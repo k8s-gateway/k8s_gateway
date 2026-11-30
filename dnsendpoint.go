@@ -2,9 +2,8 @@ package gateway
 
 import (
 	"context"
-	"net/netip"
+	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -60,8 +59,8 @@ func initializeDNSEndpointController(ctx context.Context, ctrl *KubeController, 
 		defaultResyncPeriod,
 		cache.Indexers{externalDNSHostnameIndex: dnsEndpointTargetIndexFunc},
 	)
-	resource.lookup = lookupDNSEndpoint(dnsEndpointController)
-	resource.lookupMX = lookupDNSEndpointMX(dnsEndpointController)
+	resource.lookup = noop
+	resource.lookupRecords = lookupDNSEndpointRecords(dnsEndpointController)
 	ctrl.controllers = append(ctrl.controllers, dnsEndpointController)
 	log.Infof("DNSEndpoint controller initialized")
 }
@@ -117,71 +116,52 @@ func dnsEndpointObjects(ctrl cache.SharedIndexInformer, indexKeys []string) []in
 	return objs
 }
 
-// parseMXTarget parses an external-dns MX target of the form "<preference> <host>",
-// e.g. "10 mail.example.com.". It returns false for malformed targets.
-func parseMXTarget(target string) (mxRecord, bool) {
-	fields := strings.Fields(target)
-	if len(fields) != 2 {
-		return mxRecord{}, false
-	}
-	pref, err := strconv.ParseUint(fields[0], 10, 16)
-	if err != nil {
-		return mxRecord{}, false
-	}
-	if _, ok := dns.IsDomainName(fields[1]); !ok {
-		return mxRecord{}, false
-	}
-	return mxRecord{Preference: uint16(pref), Host: dns.Fqdn(fields[1])}, true
-}
-
-// lookupDNSEndpointMX returns the MX entries of DNSEndpoint endpoints matching the index keys.
-func lookupDNSEndpointMX(ctrl cache.SharedIndexInformer) lookupMXFunc {
-	return func(indexKeys []string) (result []mxRecord) {
+func lookupDNSEndpointRecords(ctrl cache.SharedIndexInformer) lookupRecordFunc {
+	return func(indexKeys []string) (records []dns.RR) {
 		for _, obj := range dnsEndpointObjects(ctrl, indexKeys) {
 			dnsEndpoint, _ := obj.(*externaldnsv1.DNSEndpoint)
 			if dnsEndpoint == nil {
 				continue
 			}
 			for _, endpoint := range dnsEndpoint.Spec.Endpoints {
-				if endpoint.RecordType != "MX" {
+				if endpoint == nil {
 					continue
 				}
 				for _, target := range endpoint.Targets {
-					mx, ok := parseMXTarget(target)
-					if !ok {
-						log.Debugf("Ignoring invalid MX target %q for DNSEndpoint %s", target, dnsEndpoint.Name)
+					record, err := parseDNSEndpointRecord(endpoint.RecordType, endpoint.DNSName, target)
+					if err != nil {
+						log.Debugf("Ignoring invalid %s target %q for DNSEndpoint %s: %v", endpoint.RecordType, target, dnsEndpoint.Name, err)
 						continue
 					}
-					result = append(result, mx)
+					records = append(records, record)
 				}
 			}
 		}
-		return result
+		return records
 	}
 }
 
-func lookupDNSEndpoint(ctrl cache.SharedIndexInformer) func([]string) (results []netip.Addr, raws []string) {
-	return func(indexKeys []string) (result []netip.Addr, raw []string) {
-		objs := dnsEndpointObjects(ctrl, indexKeys)
-		log.Debugf("Found %d matching DNSEndpoint objects", len(objs))
-		for _, obj := range objs {
-			dnsEndpoint, _ := obj.(*externaldnsv1.DNSEndpoint)
-
-			for _, endpoint := range dnsEndpoint.Spec.Endpoints {
-				for _, target := range endpoint.Targets {
-					if endpoint.RecordType == "A" || endpoint.RecordType == "AAAA" {
-						addr, err := netip.ParseAddr(target)
-						if err != nil {
-							continue
-						}
-						result = append(result, addr)
-					}
-					if endpoint.RecordType == "TXT" {
-						raw = append(raw, target)
-					}
-				}
-			}
-		}
-		return result, raw
+func parseDNSEndpointRecord(recordType, name, target string) (dns.RR, error) {
+	if _, ok := dns.IsDomainName(name); !ok {
+		return nil, fmt.Errorf("invalid DNS name %q", name)
 	}
+	if strings.ContainsAny(target, "\r\n") {
+		return nil, fmt.Errorf("target contains a line break")
+	}
+
+	header := dns.RR_Header{
+		Name:   dns.Fqdn(name),
+		Rrtype: dns.StringToType[strings.ToUpper(recordType)],
+		Class:  dns.ClassINET,
+		Ttl:    ttlDefault,
+	}
+	if strings.EqualFold(recordType, "TXT") {
+		return &dns.TXT{Hdr: header, Txt: split255(target)}, nil
+	}
+
+	record, err := dns.NewRR(fmt.Sprintf("%s %d IN %s %s", header.Name, header.Ttl, recordType, target))
+	if err != nil {
+		return nil, err
+	}
+	return record, nil
 }

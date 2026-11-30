@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/miekg/dns"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -182,18 +183,19 @@ func newDNSEndpointIndexer() cache.Indexer {
 	})
 }
 
-func TestLookupDNSEndpoint(t *testing.T) {
+func TestLookupDNSEndpointRecords(t *testing.T) {
 	fakeIndexer := newDNSEndpointIndexer()
 	ep := &externaldnsv1.DNSEndpoint{
 		ObjectMeta: metav1.ObjectMeta{Name: "ep1", Namespace: "ns1"},
 		Spec: externaldnsv1.DNSEndpointSpec{
 			Endpoints: []*endpoint.Endpoint{
-				// valid A record
 				{DNSName: "svc.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}},
-				// valid AAAA record
 				{DNSName: "svc.example.com", RecordType: "AAAA", Targets: []string{"2001:db8::1"}},
-				// TXT record — goes into raw, not result
 				{DNSName: "svc.example.com", RecordType: "TXT", Targets: []string{"heritage=external-dns"}},
+				{DNSName: "svc.example.com", RecordType: "MX", Targets: []string{"10 mx.example.com"}},
+				{DNSName: "svc.example.com", RecordType: "CNAME", Targets: []string{"canonical.example.com"}},
+				{DNSName: "svc.example.com", RecordType: "SRV", Targets: []string{"1 2 443 service.example.com"}},
+				{DNSName: "svc.example.com", RecordType: "MX", Targets: []string{"invalid"}},
 			},
 		},
 	}
@@ -201,52 +203,27 @@ func TestLookupDNSEndpoint(t *testing.T) {
 		t.Fatalf("failed to add DNSEndpoint to indexer: %v", err)
 	}
 
-	lookup := lookupDNSEndpoint(&fakeSharedIndexInformer{indexer: fakeIndexer})
-	result, raw := lookup([]string{"svc.example.com"})
-
-	if len(result) != 2 {
-		t.Errorf("expected 2 IP results (1 A + 1 AAAA), got %d: %v", len(result), result)
-	}
-	if len(raw) != 1 || raw[0] != "heritage=external-dns" {
-		t.Errorf("expected 1 TXT result %q, got %v", "heritage=external-dns", raw)
-	}
-}
-
-func TestLookupDNSEndpoint_InvalidIP(t *testing.T) {
-	fakeIndexer := newDNSEndpointIndexer()
-	ep := &externaldnsv1.DNSEndpoint{
-		ObjectMeta: metav1.ObjectMeta{Name: "ep2", Namespace: "ns1"},
-		Spec: externaldnsv1.DNSEndpointSpec{
-			Endpoints: []*endpoint.Endpoint{
-				{DNSName: "bad.example.com", RecordType: "A", Targets: []string{"not-an-ip", "192.0.2.5"}},
-			},
-		},
-	}
-	if err := fakeIndexer.Add(ep); err != nil {
-		t.Fatalf("failed to add DNSEndpoint to indexer: %v", err)
+	records := lookupDNSEndpointRecords(&fakeSharedIndexInformer{indexer: fakeIndexer})([]string{"svc.example.com"})
+	if len(records) != 6 {
+		t.Fatalf("expected 6 valid records, got %d: %v", len(records), records)
 	}
 
-	lookup := lookupDNSEndpoint(&fakeSharedIndexInformer{indexer: fakeIndexer})
-	result, _ := lookup([]string{"bad.example.com"})
-
-	if len(result) != 1 {
-		t.Errorf("expected 1 valid IP (invalid one skipped), got %d: %v", len(result), result)
+	gotTypes := make(map[uint16]int)
+	for _, record := range records {
+		gotTypes[record.Header().Rrtype]++
 	}
-	if result[0].String() != "192.0.2.5" {
-		t.Errorf("expected 192.0.2.5, got %s", result[0])
+	for _, recordType := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeTXT, dns.TypeMX, dns.TypeCNAME, dns.TypeSRV} {
+		if gotTypes[recordType] != 1 {
+			t.Errorf("expected one %s record, got %d", dns.TypeToString[recordType], gotTypes[recordType])
+		}
 	}
 }
 
 func TestLookupDNSEndpoint_NoMatch(t *testing.T) {
 	fakeIndexer := newDNSEndpointIndexer()
-	lookup := lookupDNSEndpoint(&fakeSharedIndexInformer{indexer: fakeIndexer})
-	result, raw := lookup([]string{"unknown.example.com"})
-
-	if len(result) != 0 {
-		t.Errorf("expected no IP results, got: %v", result)
-	}
-	if len(raw) != 0 {
-		t.Errorf("expected no raw results, got: %v", raw)
+	records := lookupDNSEndpointRecords(&fakeSharedIndexInformer{indexer: fakeIndexer})([]string{"unknown.example.com"})
+	if len(records) != 0 {
+		t.Errorf("expected no records, got: %v", records)
 	}
 }
 
@@ -275,69 +252,36 @@ func TestDNSEndpointLister(t *testing.T) {
 	}
 }
 
-func TestParseMXTarget(t *testing.T) {
+func TestParseDNSEndpointRecord(t *testing.T) {
 	tests := []struct {
-		target string
-		want   mxRecord
-		ok     bool
+		recordType string
+		target     string
+		wantType   uint16
+		want       string
+		wantErr    bool
 	}{
-		{"10 mail.example.com.", mxRecord{Preference: 10, Host: "mail.example.com."}, true},
-		{"10 mail.example.com", mxRecord{Preference: 10, Host: "mail.example.com."}, true},
-		{"  0   mx.example.com.  ", mxRecord{Preference: 0, Host: "mx.example.com."}, true},
-		{"65535 mx.example.com.", mxRecord{Preference: 65535, Host: "mx.example.com."}, true},
-		{"65536 mx.example.com.", mxRecord{}, false},
-		{"-1 mx.example.com.", mxRecord{}, false},
-		{"abc mx.example.com.", mxRecord{}, false},
-		{"mail.example.com.", mxRecord{}, false},
-		{"10", mxRecord{}, false},
-		{"10 mail.example.com. extra", mxRecord{}, false},
-		{"", mxRecord{}, false},
+		{"A", "192.0.2.1", dns.TypeA, "192.0.2.1", false},
+		{"AAAA", "2001:db8::1", dns.TypeAAAA, "2001:db8::1", false},
+		{"TXT", "hello world", dns.TypeTXT, `"hello world"`, false},
+		{"MX", "10 mail.example.com", dns.TypeMX, "10 mail.example.com.", false},
+		{"MX", "65535 mail.example.com", dns.TypeMX, "65535 mail.example.com.", false},
+		{"CNAME", "canonical.example.com", dns.TypeCNAME, "canonical.example.com.", false},
+		{"SRV", "1 2 443 service.example.com", dns.TypeSRV, "1 2 443 service.example.com.", false},
+		{"CAA", `0 issue "letsencrypt.org"`, dns.TypeCAA, `0 issue "letsencrypt.org"`, false},
+		{"MX", "invalid", 0, "", true},
+		{"MX", "65536 mail.example.com", 0, "", true},
+		{"MX", "-1 mail.example.com", 0, "", true},
+		{"UNKNOWN", "target.example.com", 0, "", true},
+		{"A", "192.0.2.1\nexample.com. 60 IN A 192.0.2.2", 0, "", true},
 	}
 	for _, tc := range tests {
-		got, ok := parseMXTarget(tc.target)
-		if ok != tc.ok || got != tc.want {
-			t.Errorf("parseMXTarget(%q) = (%v, %v), want (%v, %v)", tc.target, got, ok, tc.want, tc.ok)
+		got, err := parseDNSEndpointRecord(tc.recordType, "mail.example.com", tc.target)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("parseDNSEndpointRecord(%q, %q) error = %v, wantErr %v", tc.recordType, tc.target, err, tc.wantErr)
+			continue
 		}
-	}
-}
-
-func TestLookupDNSEndpointMX(t *testing.T) {
-	fakeIndexer := newDNSEndpointIndexer()
-	ep := &externaldnsv1.DNSEndpoint{
-		ObjectMeta: metav1.ObjectMeta{Name: "mx-ep", Namespace: "ns1"},
-		Spec: externaldnsv1.DNSEndpointSpec{
-			Endpoints: []*endpoint.Endpoint{
-				{DNSName: "mail.example.com", RecordType: "A", Targets: []string{"192.0.2.10"}},
-				{DNSName: "mail.example.com", RecordType: "MX", Targets: []string{"10 mx1.example.com.", "20 mx2.example.com", "garbage", "x mx3.example.com."}},
-			},
-		},
-	}
-	if err := fakeIndexer.Add(ep); err != nil {
-		t.Fatalf("failed to add DNSEndpoint to indexer: %v", err)
-	}
-	informer := &fakeSharedIndexInformer{indexer: fakeIndexer}
-
-	got := lookupDNSEndpointMX(informer)([]string{"mail.example.com"})
-	want := []mxRecord{
-		{Preference: 10, Host: "mx1.example.com."},
-		{Preference: 20, Host: "mx2.example.com."},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("expected %d MX records (invalid targets skipped), got %d: %v", len(want), len(got), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("MX record %d: expected %v, got %v", i, want[i], got[i])
+		if err == nil && (got.Header().Rrtype != tc.wantType || got.String() != "mail.example.com.\t60\tIN\t"+dns.TypeToString[tc.wantType]+"\t"+tc.want) {
+			t.Errorf("parseDNSEndpointRecord(%q, %q) = %v, want type %s and RDATA %q", tc.recordType, tc.target, got, dns.TypeToString[tc.wantType], tc.want)
 		}
-	}
-
-	// MX targets must not leak into the A/AAAA/TXT lookup
-	addrs, raws := lookupDNSEndpoint(informer)([]string{"mail.example.com"})
-	if len(addrs) != 1 || len(raws) != 0 {
-		t.Errorf("expected only the A record from the regular lookup, got addrs=%v raws=%v", addrs, raws)
-	}
-
-	if none := lookupDNSEndpointMX(informer)([]string{"unknown.example.com"}); len(none) != 0 {
-		t.Errorf("expected no MX results for unknown name, got %v", none)
 	}
 }

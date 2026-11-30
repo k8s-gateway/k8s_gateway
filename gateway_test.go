@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -80,6 +81,114 @@ func TestPlugin(t *testing.T) {
 		}
 		if err = test.SortAndCheck(resp, tc); err != nil {
 			t.Errorf("Test %d failed with error: %v", i, err)
+		}
+	}
+}
+
+func TestPluginGenericDNSEndpointRecords(t *testing.T) {
+	tests := []struct {
+		name   string
+		qname  string
+		qtype  uint16
+		record string
+		want   string
+		legacy string
+	}{
+		{
+			name:   "CAA",
+			qname:  "policy.example.com.",
+			qtype:  dns.TypeCAA,
+			record: `policy.example.com. 60 IN CAA 0 issue "letsencrypt.org"`,
+			want:   `policy.example.com. 60 IN CAA 0 issue "letsencrypt.org"`,
+		},
+		{
+			name:   "CNAME answers A query",
+			qname:  "alias.example.com.",
+			qtype:  dns.TypeA,
+			record: "alias.example.com. 60 IN CNAME canonical.example.net.",
+			want:   "alias.example.com. 60 IN CNAME canonical.example.net.",
+			legacy: "192.0.2.1",
+		},
+		{
+			name:   "NS",
+			qname:  "delegation.example.com.",
+			qtype:  dns.TypeNS,
+			record: "delegation.example.com. 60 IN NS ns1.example.net.",
+			want:   "delegation.example.com. 60 IN NS ns1.example.net.",
+		},
+		{
+			name:   "SOA",
+			qname:  "zone.example.com.",
+			qtype:  dns.TypeSOA,
+			record: "zone.example.com. 60 IN SOA ns.example.com. hostmaster.example.com. 1 7200 1800 86400 60",
+			want:   "zone.example.com. 60 IN SOA ns.example.com. hostmaster.example.com. 1 7200 1800 86400 60",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			record, err := dns.NewRR(tc.record)
+			if err != nil {
+				t.Fatalf("failed to parse test record: %v", err)
+			}
+			want, err := dns.NewRR(tc.want)
+			if err != nil {
+				t.Fatalf("failed to parse expected record: %v", err)
+			}
+
+			gw := newGateway()
+			gw.Zones = []string{"example.com."}
+			gw.Controller = &KubeController{hasSynced: true}
+			gw.lookupResource("DNSEndpoint").lookupRecords = func([]string) []dns.RR {
+				return []dns.RR{dns.Copy(record)}
+			}
+			if tc.legacy != "" {
+				gw.lookupResource("Ingress").lookup = func([]string) ([]netip.Addr, []string) {
+					return []netip.Addr{netip.MustParseAddr(tc.legacy)}, nil
+				}
+			}
+
+			request := new(dns.Msg)
+			request.SetQuestion(tc.qname, tc.qtype)
+			writer := dnstest.NewRecorder(&test.ResponseWriter{})
+			if _, err := gw.ServeDNS(context.Background(), writer, request); err != nil {
+				t.Fatalf("ServeDNS returned error: %v", err)
+			}
+			if writer.Msg == nil || len(writer.Msg.Answer) != 1 {
+				t.Fatalf("expected one answer, got %#v", writer.Msg)
+			}
+			if got := writer.Msg.Answer[0].String(); got != want.String() {
+				t.Errorf("answer = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestMXAdditionalIncludesDNSEndpointAddresses(t *testing.T) {
+	addressRecords := []dns.RR{
+		&dns.A{
+			Hdr: dns.RR_Header{Name: "mail.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.ParseIP("192.0.2.10"),
+		},
+		&dns.AAAA{
+			Hdr:  dns.RR_Header{Name: "mail.example.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+			AAAA: net.ParseIP("2001:db8::10"),
+		},
+	}
+
+	gw := newGateway()
+	gw.Zones = []string{"example.com."}
+	gw.lookupResource("DNSEndpoint").lookupRecords = func([]string) []dns.RR {
+		return addressRecords
+	}
+
+	got := gw.mxAdditional([]mxRecord{{Host: "mail.example.com."}})
+	if len(got) != 2 {
+		t.Fatalf("expected A and AAAA glue records, got %v", got)
+	}
+	for i := range addressRecords {
+		if got[i].String() != addressRecords[i].String() {
+			t.Errorf("additional record %d = %v, want %v", i, got[i], addressRecords[i])
 		}
 	}
 }
@@ -378,19 +487,23 @@ func testDNSEndpointLookup(keys []string) (results []netip.Addr, raws []string) 
 	return results, raws
 }
 
-var testDNSEndpointMXIndexes = map[string][]mxRecord{
+var testDNSEndpointRecordIndexes = map[string][]dns.RR{
 	"endpoint.example.com": {
-		{Preference: 10, Host: "domain.example.com."},
-		{Preference: 20, Host: "backup.mail.net."},
+		test.MX("endpoint.example.com. 60 IN MX 10 domain.example.com."),
+		test.MX("endpoint.example.com. 60 IN MX 20 backup.mail.net."),
 		// duplicate, must be collapsed in the answer
-		{Preference: 10, Host: "Domain.Example.com."},
+		test.MX("endpoint.example.com. 60 IN MX 10 Domain.Example.com."),
 	},
-	"mxonly.example.com": {{Preference: 5, Host: "mail.external.net."}},
+	"mxonly.example.com": {
+		test.MX("mxonly.example.com. 60 IN MX 5 mail.external.net."),
+	},
 }
 
-func testDNSEndpointMXLookup(keys []string) (results []mxRecord) {
+func testDNSEndpointRecordLookup(keys []string) (results []dns.RR) {
 	for _, key := range keys {
-		results = append(results, testDNSEndpointMXIndexes[strings.ToLower(key)]...)
+		for _, record := range testDNSEndpointRecordIndexes[strings.ToLower(key)] {
+			results = append(results, dns.Copy(record))
+		}
 	}
 	return results
 }
@@ -404,7 +517,7 @@ func setupLookupFuncs(gw *Gateway) {
 	}
 	if resource := gw.lookupResource("DNSEndpoint"); resource != nil {
 		resource.lookup = testDNSEndpointLookup
-		resource.lookupMX = testDNSEndpointMXLookup
+		resource.lookupRecords = testDNSEndpointRecordLookup
 	}
 }
 

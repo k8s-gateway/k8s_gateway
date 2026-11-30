@@ -14,6 +14,7 @@ import (
 )
 
 type lookupFunc func(indexKeys []string) (results []netip.Addr, raws []string)
+type lookupRecordFunc func(indexKeys []string) []dns.RR
 
 type loadBalancerAddressPreference string
 
@@ -28,14 +29,10 @@ type mxRecord struct {
 	Host       string
 }
 
-// lookupMXFunc returns the MX entries for the first matching index keys.
-// It is optional: resources that cannot carry MX data leave it nil.
-type lookupMXFunc func(indexKeys []string) []mxRecord
-
 type resourceWithIndex struct {
-	name     string
-	lookup   lookupFunc
-	lookupMX lookupMXFunc
+	name          string
+	lookup        lookupFunc
+	lookupRecords lookupRecordFunc
 }
 
 // Static resources with their default noop function
@@ -191,11 +188,12 @@ func (gw *Gateway) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Ms
 	log.Debugf("computed response addresses %v", addrs)
 	log.Debugf("computed response raws %v", raws)
 
-	mxs := gw.getMatchingMX(indexKeySets)
-	log.Debugf("computed response mx records %v", mxs)
+	records := gw.getMatchingRecords(indexKeySets)
+	log.Debugf("computed response resource records %v", records)
+	nameExists := len(addrs) > 0 || len(raws) > 0 || len(records) > 0
 
 	// Fall through if no host matches
-	if len(addrs) == 0 && len(raws) == 0 && len(mxs) == 0 && gw.Fall.Through(qname) {
+	if !nameExists && gw.Fall.Through(qname) {
 		return plugin.NextOrFailure(gw.Name(), gw.Next, ctx, w, r)
 	}
 
@@ -214,83 +212,93 @@ func (gw *Gateway) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Ms
 		}
 	}
 
+	queryRecords := matchingRecords(records, state.QType(), state.Name(), gw.ttlLow)
+
 	switch state.QType() {
 	case dns.TypeA:
+		var answers []dns.RR
+		if isCNAMEAnswer(queryRecords) {
+			answers = queryRecords
+		} else {
+			answers = append(gw.A(state.Name(), ipv4Addrs), queryRecords...)
+		}
 
-		if len(ipv4Addrs) == 0 {
+		if len(answers) == 0 {
 
-			if !isRootZoneQuery {
+			if !isRootZoneQuery && !nameExists {
 				// No match, return NXDOMAIN
 				m.Rcode = dns.RcodeNameError
-			}
-
-			// as per rfc4074 #3 (symmetric: IPv6-only record yields NODATA for A queries)
-			if len(ipv6Addrs) > 0 || len(mxs) > 0 {
-				m.Rcode = dns.RcodeSuccess
 			}
 
 			m.Ns = []dns.RR{gw.soa(state)}
 
 		} else {
 
-			m.Answer = gw.A(state.Name(), ipv4Addrs)
+			m.Answer = answers
 		}
 	case dns.TypeAAAA:
+		var answers []dns.RR
+		if isCNAMEAnswer(queryRecords) {
+			answers = queryRecords
+		} else {
+			answers = append(gw.AAAA(state.Name(), ipv6Addrs), queryRecords...)
+		}
 
-		if len(ipv6Addrs) == 0 {
+		if len(answers) == 0 {
 
-			if !isRootZoneQuery {
+			if !isRootZoneQuery && !nameExists {
 				// No match, return NXDOMAIN
 				m.Rcode = dns.RcodeNameError
-			}
-
-			// as per rfc4074 #3
-			if len(ipv4Addrs) > 0 || len(mxs) > 0 {
-				m.Rcode = dns.RcodeSuccess
 			}
 
 			m.Ns = []dns.RR{gw.soa(state)}
 
 		} else {
 
-			m.Answer = gw.AAAA(state.Name(), ipv6Addrs)
+			m.Answer = answers
 		}
 	case dns.TypeTXT:
+		var answers []dns.RR
+		if isCNAMEAnswer(queryRecords) {
+			answers = queryRecords
+		} else {
+			answers = append(gw.TXT(state.Name(), raws), queryRecords...)
+		}
 
-		if len(raws) == 0 {
+		if len(answers) == 0 {
 
-			if !isRootZoneQuery {
+			if !isRootZoneQuery && !nameExists {
 				// No match, return NXDOMAIN
 				m.Rcode = dns.RcodeNameError
 			}
 
-			// the name exists but only carries MX data: NODATA
-			if len(mxs) > 0 {
-				m.Rcode = dns.RcodeSuccess
-			}
-
 			m.Ns = []dns.RR{gw.soa(state)}
 		} else {
-			m.Answer = gw.TXT(state.Name(), raws)
+			m.Answer = answers
 		}
 	case dns.TypeMX:
+		mxs := mxRecordsFromRR(queryRecords)
 
 		if len(mxs) == 0 {
 
-			// NXDOMAIN only when the name does not exist at all. A name that
-			// has A/AAAA/TXT data but no MX data yields NODATA.
-			if !isRootZoneQuery && len(addrs) == 0 && len(raws) == 0 {
+			if len(queryRecords) > 0 {
+				m.Answer = queryRecords
+			} else if !isRootZoneQuery && !nameExists {
 				m.Rcode = dns.RcodeNameError
+				m.Ns = []dns.RR{gw.soa(state)}
+			} else {
+				m.Ns = []dns.RR{gw.soa(state)}
 			}
-
-			m.Ns = []dns.RR{gw.soa(state)}
 		} else {
 			m.Answer = gw.MX(state.Name(), mxs)
 			m.Extra = gw.mxAdditional(mxs)
 		}
 	case dns.TypeSOA:
-
-		m.Answer = []dns.RR{gw.soa(state)}
+		if !isRootZoneQuery && len(queryRecords) > 0 {
+			m.Answer = queryRecords
+		} else {
+			m.Answer = []dns.RR{gw.soa(state)}
+		}
 
 	case dns.TypeNS:
 
@@ -302,12 +310,18 @@ func (gw *Gateway) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Ms
 				rr.Header().Ttl = gw.ttlSOA
 				m.Extra = append(m.Extra, rr)
 			}
+		} else if len(queryRecords) > 0 {
+			m.Answer = queryRecords
 		} else {
 			m.Ns = []dns.RR{gw.soa(state)}
 		}
 
 	default:
-		m.Ns = []dns.RR{gw.soa(state)}
+		if len(queryRecords) > 0 {
+			m.Answer = queryRecords
+		} else {
+			m.Ns = []dns.RR{gw.soa(state)}
+		}
 	}
 
 	// Force to true to fix broken behaviour of legacy glibc `getaddrinfo`.
@@ -386,31 +400,88 @@ func (gw *Gateway) getMatchingAddresses(indexKeySets [][]string) ([]netip.Addr, 
 	return nil, nil
 }
 
-// Gets the MX entries associated with the first set of index keys for which
-// any resource has MX data. Unlike getMatchingAddresses it consults every
-// resource that supports MX, so MX data is not hidden by A/AAAA matches found
-// in another resource.
-func (gw *Gateway) getMatchingMX(indexKeySets [][]string) []mxRecord {
+// getMatchingRecords returns records from the first matching index-key set.
+func (gw *Gateway) getMatchingRecords(indexKeySets [][]string) []dns.RR {
 	for _, indexKeys := range indexKeySets {
-		var mxs []mxRecord
+		var records []dns.RR
 		for _, resource := range gw.Resources {
-			if resource.lookupMX == nil {
+			if resource.lookupRecords == nil {
 				continue
 			}
-			mxs = append(mxs, resource.lookupMX(indexKeys)...)
+			records = append(records, resource.lookupRecords(indexKeys)...)
 		}
-		if len(mxs) > 0 {
-			return mxs
+		if len(records) > 0 {
+			return records
 		}
 	}
 
 	return nil
 }
 
+func matchingRecords(records []dns.RR, recordType uint16, name string, ttl uint32) []dns.RR {
+	var matches []dns.RR
+	if recordType != dns.TypeCNAME {
+		matches = matchingRecordsOfType(records, dns.TypeCNAME)
+	}
+	if len(matches) == 0 {
+		matches = matchingRecordsOfType(records, recordType)
+	}
+
+	return recordsWithName(matches, name, ttl)
+}
+
+func recordsWithName(records []dns.RR, name string, ttl uint32) []dns.RR {
+	results := make([]dns.RR, 0, len(records))
+	for _, record := range records {
+		copy := dns.Copy(record)
+		copy.Header().Name = name
+		copy.Header().Ttl = ttl
+		results = append(results, copy)
+	}
+	return results
+}
+
+func isCNAMEAnswer(records []dns.RR) bool {
+	return len(records) > 0 && records[0].Header().Rrtype == dns.TypeCNAME
+}
+
+func matchingRecordsOfType(records []dns.RR, recordType uint16) []dns.RR {
+	var matches []dns.RR
+	for _, record := range records {
+		if record != nil && record.Header().Rrtype == recordType {
+			matches = append(matches, record)
+		}
+	}
+	return matches
+}
+
+func mxRecordsFromRR(records []dns.RR) []mxRecord {
+	var mxs []mxRecord
+	for _, record := range records {
+		mx, ok := record.(*dns.MX)
+		if !ok {
+			continue
+		}
+		mxs = append(mxs, mxRecord{Preference: mx.Preference, Host: mx.Mx})
+	}
+	return mxs
+}
+
 // mxAdditional builds the additional section for an MX answer: A/AAAA records
 // for every exchange host that this plugin is itself authoritative for.
 func (gw *Gateway) mxAdditional(mxs []mxRecord) (extra []dns.RR) {
 	seen := make(map[string]struct{})
+	seenRecords := make(map[string]struct{})
+	appendUnique := func(records ...dns.RR) {
+		for _, record := range records {
+			key := strings.ToLower(record.String())
+			if _, ok := seenRecords[key]; ok {
+				continue
+			}
+			seenRecords[key] = struct{}{}
+			extra = append(extra, record)
+		}
+	}
 	for _, mx := range mxs {
 		host := dns.Fqdn(mx.Host)
 		if _, ok := seen[strings.ToLower(host)]; ok {
@@ -435,8 +506,12 @@ func (gw *Gateway) mxAdditional(mxs []mxRecord) (extra []dns.RR) {
 				ipv6Addrs = append(ipv6Addrs, addr)
 			}
 		}
-		extra = append(extra, gw.A(host, ipv4Addrs)...)
-		extra = append(extra, gw.AAAA(host, ipv6Addrs)...)
+		appendUnique(gw.A(host, ipv4Addrs)...)
+		appendUnique(gw.AAAA(host, ipv6Addrs)...)
+
+		records := gw.getMatchingRecords(gw.getQueryIndexKeySets(host, zone))
+		appendUnique(recordsWithName(matchingRecordsOfType(records, dns.TypeA), host, gw.ttlLow)...)
+		appendUnique(recordsWithName(matchingRecordsOfType(records, dns.TypeAAAA), host, gw.ttlLow)...)
 	}
 	return extra
 }
