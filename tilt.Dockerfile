@@ -1,4 +1,4 @@
-FROM alpine:3.24 AS certs
+FROM alpine:3.25 AS certs
 
 RUN apk --update --no-cache add ca-certificates
 
