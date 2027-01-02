@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/coredns/caddy v1.1.4
 	github.com/coredns/coredns v1.15.0
-	github.com/miekg/dns v1.1.74
+	github.com/miekg/dns v1.1.75
 	k8s.io/api v0.37.3
 	k8s.io/apiextensions-apiserver v0.37.3
 	k8s.io/apimachinery v0.37.3
