@@ -11,7 +11,7 @@ concurrency:
 jobs:
   pr-info:
     name: Collect PR metadata
-    runs-on: codeberg-tiny-lazy
+    runs-on: self-hosted
     outputs:
       isRenovatePR: ${{ startsWith(github.head_ref, 'renovate/') && 'true' || 'false' }}
       isFork: ${{ github.event.pull_request.head.repo.full_name != github.repository && 'true' || 'false' }}
@@ -31,7 +31,7 @@ jobs:
 
   pr-changes:
     name: Collect PR changes
-    runs-on: codeberg-tiny-lazy
+    runs-on: self-hosted
     outputs:
       changed-files: ${{ steps.changed-files.outputs.changed_files }}
     steps:
@@ -51,7 +51,7 @@ jobs:
 
   verify-chart:
     name: Verify chart version/changelog
-    runs-on: codeberg-tiny-lazy
+    runs-on: self-hosted
     if: contains(needs.pr-changes.outputs.changed-files, 'chart/')
     needs:
       - pr-changes
