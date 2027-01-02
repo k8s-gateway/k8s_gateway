@@ -55,7 +55,7 @@ jobs:
           path: src
 
       - name: Install Mise and required tools
-        uses: https://github.com/jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+        uses: https://github.com/jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f # v5.9.1
         with:
           working_directory: src/chart
 
